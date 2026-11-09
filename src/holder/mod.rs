@@ -46,6 +46,7 @@ pub fn serve(paths: Paths, id: &str) -> Result<()> {
         master: None,
         child: None,
         lease: None,
+        exit: None,
         stopping: false,
     }));
     crate::herdr::relay::start(Arc::clone(&shared), dir.join("herdr-api.sock"))?;
@@ -65,18 +66,19 @@ pub fn serve(paths: Paths, id: &str) -> Result<()> {
                 state.stopping = true;
                 break;
             }
-            if let Some(child) = state.child.as_mut() {
-                if let Some(status) = child.try_wait()? {
-                    if state.meta.state != "exited" {
-                        state.meta.state = "exited".into();
-                        state.meta.reason = format!(
-                            "owned child exited: code={} signal={:?}",
-                            status.exit_code(),
-                            status.signal()
-                        );
-                        state.persist();
-                    }
-                }
+            let watching = state.exit.is_none();
+            let observed = match state.child.as_mut() {
+                Some(child) if watching => child.try_wait()?.map(|status| {
+                    format!("code={} signal={:?}", status.exit_code(), status.signal())
+                }),
+                _ => None,
+            };
+            if let Some(status) = observed {
+                state.exited(status, Instant::now());
+            }
+            if state.exit_grace_passed(Instant::now()) {
+                state.end_after_exit("its exit was not shown within the detached grace");
+                break;
             }
         }
         match listener.accept() {
@@ -103,6 +105,17 @@ pub fn serve(paths: Paths, id: &str) -> Result<()> {
                 std::thread::sleep(Duration::from_millis(100));
             }
         }
+    }
+    let state = shared.lock().map_err(|_| "holder mutex poisoned")?;
+    if state.meta.ended_deliberately() {
+        // A deliberate end takes its record and runtime directory with it; a failed drop
+        // keeps the record for reconcile to drop once this holder is proven gone.
+        if let Err(error) = state.meta.drop_record(&state.paths) {
+            eprintln!(
+                "herdr-shield: dropping the record of ended holder {id} failed: {error}; record retained"
+            );
+        }
+        return Ok(());
     }
     fs::remove_file(dir.join("holder.sock"))?;
     fs::remove_file(dir.join("herdr-api.sock"))?;
@@ -148,6 +161,9 @@ fn connection(mut stream: UnixStream, shared: Shared) -> Result<()> {
         protocol::write(&mut stream,&hello.reply("welcome",json!({"major":1,"minor":0,"features":["snapshot-sha256","lease-v1","binding-proof-v1","terminal-sideband-v1","theme-v1"],"generation":state.meta.generation,"version":state.meta.version,"state":state.meta.state,"child":state.meta.child})))?;
     }
     let owner = random_id()?;
+    // Set once this connection, holding the input lease, was rendered the exited child's
+    // final screen: the exit has been shown, and the holder ends when this client detaches.
+    let mut shown = false;
     let result = (|| -> Result<()> {
         loop {
             let frame = protocol::read(&mut stream)?;
@@ -175,6 +191,10 @@ fn connection(mut stream: UnixStream, shared: Shared) -> Result<()> {
                 let revision = terminal.revision;
                 let generation = state.meta.generation;
                 let lifecycle = state.meta.state.clone();
+                let leased = state
+                    .lease
+                    .as_ref()
+                    .is_some_and(|lease| lease.owner == owner);
                 let sideband = terminal
                     .sideband
                     .since(frame.payload["sideband_after"].as_u64());
@@ -188,6 +208,7 @@ fn connection(mut stream: UnixStream, shared: Shared) -> Result<()> {
                     response.generation = generation;
                     protocol::write(&mut stream, &response)?;
                 }
+                shown |= leased && lifecycle == "exited";
                 continue;
             }
             if frame.kind == "bind" {
@@ -207,6 +228,11 @@ fn connection(mut stream: UnixStream, shared: Shared) -> Result<()> {
                 continue;
             }
             let response = dispatch(&mut state, &owner, &frame);
+            if frame.kind == "detach" && shown {
+                // The client that was shown the exit detached: the holder ends now, before any
+                // other client can take the lease this connection gave up.
+                state.end_after_exit("exit shown to its attached client");
+            }
             match response {
                 Ok((kind, payload)) => {
                     if kind == "lease" {
@@ -225,10 +251,12 @@ fn connection(mut stream: UnixStream, shared: Shared) -> Result<()> {
         }
         Ok(())
     })();
-    shared
-        .lock()
-        .map_err(|_| "holder mutex poisoned")?
-        .detached(&owner)?;
+    let mut state = shared.lock().map_err(|_| "holder mutex poisoned")?;
+    let detached = state.detached(&owner);
+    if shown {
+        state.end_after_exit("exit shown to its attached client");
+    }
+    detached?;
     result
 }
 

@@ -1,6 +1,7 @@
 use std::io::Write;
 use std::sync::mpsc::{SyncSender, sync_channel};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use base64::{Engine, engine::general_purpose::STANDARD as B64};
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize};
@@ -22,6 +23,16 @@ pub struct Spawn {
     pub cols: u16,
 }
 
+/// How long a holder whose owned child exited, with no client attached, keeps its final
+/// screen and status for an attach that never comes; past it, the holder ends.
+pub const EXIT_GRACE: Duration = Duration::from_secs(60 * 60);
+
+/// The owned child's exit, observed through its own handle.
+pub struct Exit {
+    pub at: Instant,
+    pub status: String,
+}
+
 pub struct Lease {
     pub owner: String,
     pub token: String,
@@ -37,6 +48,7 @@ pub struct State {
     pub master: Option<Box<dyn MasterPty + Send>>,
     pub child: Option<Box<dyn Child + Send + Sync>>,
     pub lease: Option<Lease>,
+    pub exit: Option<Exit>,
     pub stopping: bool,
 }
 
@@ -305,6 +317,35 @@ impl State {
         Ok(())
     }
 
+    /// Records the owned child's exit; the final screen and status stay until it is shown.
+    pub fn exited(&mut self, status: String, at: Instant) {
+        self.meta.state = "exited".into();
+        self.meta.reason = format!("owned child exited: {status}");
+        self.persist();
+        self.exit = Some(Exit { at, status });
+    }
+
+    /// The exited child's detached grace has passed with no client attached.
+    pub fn exit_grace_passed(&self, now: Instant) -> bool {
+        self.lease.is_none()
+            && self
+                .exit
+                .as_ref()
+                .is_some_and(|exit| now.saturating_duration_since(exit.at) >= EXIT_GRACE)
+    }
+
+    /// Ends a holder whose owned child exited, `how` naming why now; a deliberate end, so the
+    /// holder's record goes with it. A holder already stopping keeps the end it recorded.
+    pub fn end_after_exit(&mut self, how: &str) {
+        let Some(exit) = self.exit.as_ref().filter(|_| !self.stopping) else {
+            return;
+        };
+        self.meta.state = "terminated".into();
+        self.meta.reason = format!("owned child exited: {}; {how}; holder ended", exit.status);
+        self.persist();
+        self.stopping = true;
+    }
+
     pub fn detached(&mut self, owner: &str) -> Result<()> {
         if self
             .lease
@@ -356,6 +397,7 @@ mod tests {
             master: None,
             child: None,
             lease: Some(lease),
+            exit: None,
             stopping: false,
         };
         let payload = json!({"lease":"cap","sequence":9});
@@ -368,6 +410,77 @@ mod tests {
         );
         assert!(state.check_lease("owner", 2, &payload).is_ok());
         assert!(state.check_lease("owner", 2, &payload).is_err());
+    }
+
+    #[test]
+    fn exited_child_ends_its_holder_only_after_the_detached_grace() {
+        let root =
+            std::env::temp_dir().join(format!("exit-{}", crate::config::random_id().unwrap()));
+        crate::config::secure_dir(&root).unwrap();
+        let binding = Binding {
+            socket: "/test.sock".into(),
+            pane: "w1:p1".into(),
+            tab: "w1:t1".into(),
+            workspace: "w1".into(),
+            server: Identity::read(std::process::id()).unwrap(),
+        };
+        let mut state = State {
+            paths: Paths {
+                home: root.clone(),
+                config: root.clone(),
+                state: root.clone(),
+                runtime: root.clone(),
+            },
+            meta: Metadata::new(binding, "/".into()).unwrap(),
+            terminal: Arc::new(Mutex::new(Terminal::new(Size::new(24, 80).unwrap()))),
+            writer: None,
+            master: None,
+            child: None,
+            lease: None,
+            exit: None,
+            stopping: false,
+        };
+        let at = Instant::now();
+        assert!(
+            !state.exit_grace_passed(at + EXIT_GRACE),
+            "no exit observed"
+        );
+        state.exited("code=0 signal=None".into(), at);
+        let step = Duration::from_millis(1);
+        for (leased, elapsed, expected) in [
+            (false, EXIT_GRACE - step, false),
+            (false, EXIT_GRACE, true),
+            (false, EXIT_GRACE + step, true),
+            (true, EXIT_GRACE + step, false),
+        ] {
+            state.lease = leased.then(|| Lease {
+                owner: "owner".into(),
+                token: "cap".into(),
+                generation: 1,
+                sequence: 0,
+            });
+            assert_eq!(
+                state.exit_grace_passed(at + elapsed),
+                expected,
+                "leased {leased}, {elapsed:?} after the exit"
+            );
+        }
+        state.end_after_exit("its exit was not shown within the detached grace");
+        // A later detach of a client that was shown the exit keeps the end already recorded.
+        state.end_after_exit("exit shown to its attached client");
+        let record = root.join(format!("{}.json", state.meta.id));
+        let saved = Metadata::load(&state.paths, &state.meta.id).unwrap();
+        assert_eq!(
+            (saved.state.as_str(), saved.reason.as_str(), state.stopping),
+            (
+                "terminated",
+                "owned child exited: code=0 signal=None; its exit was not shown within the detached grace; holder ended",
+                true
+            ),
+            "{}",
+            record.display()
+        );
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -398,6 +511,7 @@ mod tests {
             master: None,
             child: None,
             lease: None,
+            exit: None,
             stopping: false,
         };
         for round in 0..300 {

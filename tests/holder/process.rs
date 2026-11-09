@@ -63,7 +63,8 @@ fn rpc(
     send(stream, frame(meta, kind, generation, payload));
     read(stream)
 }
-fn snapshot(stream: &mut UnixStream, meta: &Value) -> String {
+/// One whole snapshot: its screen text and the lifecycle state it was rendered in.
+fn render(stream: &mut UnixStream, meta: &Value) -> (String, Value) {
     send(stream, frame(meta, "snapshot", 0, json!({})));
     let mut bytes = Vec::new();
     loop {
@@ -76,10 +77,15 @@ fn snapshot(stream: &mut UnixStream, meta: &Value) -> String {
         if frame["payload"]["sequence"].as_u64().unwrap() + 1
             == frame["payload"]["total"].as_u64().unwrap()
         {
-            break;
+            return (
+                String::from_utf8(bytes).unwrap(),
+                frame["payload"]["state"].clone(),
+            );
         }
     }
-    String::from_utf8(bytes).unwrap()
+}
+fn snapshot(stream: &mut UnixStream, meta: &Value) -> String {
+    render(stream, meta).0
 }
 
 #[test]
@@ -493,4 +499,222 @@ fn automatic_default_shell_refuses_detached_public_id_reuse() {
         String::from_utf8_lossy(&retry.stderr)
     );
     assert_eq!(jail.metadata()["child"], before["child"]);
+}
+
+/// A PID/boot/start identity of a process this test started and reaped: proven gone.
+fn gone_identity() -> Value {
+    let mut sleeper = std::process::Command::new("/bin/sleep")
+        .arg("60")
+        .spawn()
+        .unwrap();
+    let pid = sleeper.id();
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
+    let start: u64 = stat
+        .rsplit_once(')')
+        .unwrap()
+        .1
+        .split_whitespace()
+        .nth(19)
+        .unwrap()
+        .parse()
+        .unwrap();
+    let boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap();
+    sleeper.kill().unwrap();
+    sleeper.wait().unwrap();
+    json!({"pid":pid,"boot":boot.trim(),"start":start})
+}
+
+#[test]
+fn exited_child_holder_ends_once_its_exit_is_shown_and_ended_records_are_dropped() {
+    let jail = Jail::new("x");
+    let state = jail.root.join("state/herdr-shield");
+    let runtime = jail.root.join("run/herdr-shield");
+    let ended = |meta: &Value| {
+        let id = meta["id"].as_str().unwrap();
+        (
+            std::path::Path::new(&format!("/proc/{}", meta["holder"]["pid"])).exists(),
+            state.join(format!("{id}.json")).exists(),
+            runtime.join(id).exists(),
+        )
+    };
+    // Attached when the shell exits: the client shows the exit status, then the holder ends.
+    jail.run(&[]);
+    let attached = jail.metadata();
+    let mut client = coverage::Attachment::new(&jail, attached["id"].as_str().unwrap());
+    client.output_until(|bytes| String::from_utf8_lossy(bytes).contains("READY"));
+    client.master.write_all(b"exit\r").unwrap();
+    let shown = client.output_until(|bytes| String::from_utf8_lossy(bytes).contains("exited"));
+    let shown = String::from_utf8_lossy(&shown);
+    let line = shown[shown.rfind("herdr-shield: ").unwrap()..]
+        .split('\r')
+        .next()
+        .unwrap();
+    assert_eq!(
+        line,
+        "herdr-shield: owned child exited: code=0 signal=None; its holder ends on detach"
+    );
+    jail::poll(|| ended(&attached) == (false, false, false));
+    assert_eq!(
+        ended(&attached),
+        (false, false, false),
+        "holder alive, record and runtime directory of {}",
+        state.display()
+    );
+    drop(client);
+    // Killed while attached: the client names the end and opens the plain shell.
+    jail.run(&[]);
+    let victim = jail.metadata();
+    let id = victim["id"].as_str().unwrap();
+    let mut client = coverage::Attachment::new(&jail, id);
+    client.output_until(|bytes| String::from_utf8_lossy(bytes).contains("READY"));
+    let kill = jail.run(&["kill", id, "--confirm", id]);
+    assert!(
+        kill.status.success(),
+        "{}",
+        String::from_utf8_lossy(&kill.stderr)
+    );
+    let opened = client.output_until(|bytes| {
+        String::from_utf8_lossy(bytes).contains("opening configured plain shell")
+    });
+    let opened = String::from_utf8_lossy(&opened);
+    assert_eq!(
+        opened[opened.rfind("herdr-shield: ").unwrap()..]
+            .split('\r')
+            .next()
+            .unwrap(),
+        format!(
+            "herdr-shield: UNPROTECTED: holder {id} ended and removed its record; connection failure: failed to fill whole buffer; opening configured plain shell"
+        )
+    );
+    drop(client);
+    // Detached when the shell exits: the final status stays until an attach has shown it.
+    jail.run(&[]);
+    let detached = jail.metadata();
+    let mut leased = connect(&jail, &detached);
+    let lease = rpc(&mut leased, &detached, "acquire", 0, json!({}));
+    rpc(
+        &mut leased,
+        &detached,
+        "input",
+        lease["generation"].as_u64().unwrap(),
+        json!({"lease":lease["payload"]["lease"],"sequence":1,"data":B64.encode(b"exit\n")}),
+    );
+    drop(leased);
+    wait(|| jail.metadata()["state"] == "exited");
+    // A snapshot without the input lease is no attach: the holder keeps serving.
+    let mut watcher = connect(&jail, &detached);
+    assert_eq!(render(&mut watcher, &detached).1, "exited");
+    drop(watcher);
+    let listed: Value = serde_json::from_slice(&jail.run(&["list", "--json"]).stdout).unwrap();
+    assert_eq!(
+        listed["holders"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|holder| (
+                holder["id"].clone(),
+                holder["state"].clone(),
+                holder["reason"].clone(),
+                holder["holder_live"].clone()
+            ))
+            .collect::<Vec<_>>(),
+        [(
+            detached["id"].clone(),
+            json!("exited"),
+            json!("owned child exited: code=0 signal=None"),
+            json!(true)
+        )],
+        "the final status is kept after a snapshot without the input lease"
+    );
+    assert_eq!(ended(&detached), (true, true, true));
+    let mut next = connect(&jail, &detached);
+    rpc(&mut next, &detached, "acquire", 0, json!({}));
+    assert_eq!(render(&mut next, &detached).1, "exited");
+    // The detach itself ends the holder, while this connection is still open: no other client
+    // can take the lease it gave up.
+    assert_eq!(
+        rpc(&mut next, &detached, "detach", 0, json!({}))["type"],
+        "ack"
+    );
+    jail::poll(|| ended(&detached) == (false, false, false));
+    assert_eq!(
+        ended(&detached),
+        (false, false, false),
+        "holder alive, record and runtime directory of {}",
+        state.display()
+    );
+    drop(next);
+    // A deliberately ended holder proven gone loses its record; one lost for an unknown
+    // cause keeps it, and a failed enumeration drops nothing.
+    let record = |id: &str, state_name: &str, reason: &str| {
+        let mut value = detached.clone();
+        value["id"] = json!(id);
+        value["state"] = json!(state_name);
+        value["reason"] = json!(reason);
+        value["holder"] = gone_identity();
+        value["child"] = gone_identity();
+        value["unit"] = json!("");
+        let path = state.join(format!("{id}.json"));
+        std::fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    };
+    let [killed, lost] = ["e", "f"].map(|digit| digit.repeat(32));
+    record(&killed, "terminated", "explicit confirmed kill");
+    record(
+        &lost,
+        "running",
+        "ORPHAN: attachment transport lost; intentional close not proven",
+    );
+    std::fs::create_dir(runtime.join(&killed)).unwrap();
+    std::fs::set_permissions(
+        runtime.join(&killed),
+        std::fs::Permissions::from_mode(0o700),
+    )
+    .unwrap();
+    let listing = |output: std::process::Output| {
+        let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+        (
+            value["enumeration"].clone(),
+            value["pruned_holders"].clone(),
+            value["holders"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|holder| holder["id"].clone())
+                .collect::<Vec<_>>(),
+        )
+    };
+    let failed = jail
+        .command()
+        .args(["list", "--json"])
+        .env("HERDR_SOCKET_PATH", jail.root.join("missing.sock"))
+        .output()
+        .unwrap();
+    assert_eq!(
+        listing(failed),
+        (json!("ERROR"), json!([]), vec![json!(killed), json!(lost)])
+    );
+    // An unreadable record is a registry enumeration ERROR: it too drops nothing.
+    let unreadable = state.join(format!("{}.json", "d".repeat(32)));
+    std::fs::write(&unreadable, b"{").unwrap();
+    std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(
+        listing(jail.run(&["list", "--json"])),
+        (json!("EMPTY"), json!([]), vec![json!(killed), json!(lost)])
+    );
+    std::fs::remove_file(&unreadable).unwrap();
+    assert_eq!(
+        listing(jail.run(&["list", "--json"])),
+        (json!("EMPTY"), json!([killed]), vec![json!(lost)])
+    );
+    assert_eq!(
+        (
+            state.join(format!("{killed}.json")).exists(),
+            runtime.join(&killed).exists(),
+            state.join(format!("{lost}.json")).exists()
+        ),
+        (false, false, true),
+        "records in {}",
+        state.display()
+    );
 }

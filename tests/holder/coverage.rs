@@ -108,15 +108,15 @@ fn detached_real_output_flood_has_bounded_rss_and_reconnect_redraw() {
     );
 }
 
-struct Attachment {
+pub(super) struct Attachment {
     child: std::process::Child,
-    master: std::fs::File,
+    pub(super) master: std::fs::File,
     slave: std::os::fd::OwnedFd,
     saved: nix::sys::termios::Termios,
 }
 
 impl Attachment {
-    fn new(jail: &Jail, id: &str) -> Self {
+    pub(super) fn new(jail: &Jail, id: &str) -> Self {
         use std::os::fd::{AsRawFd, FromRawFd};
         let pty = nix::pty::openpty(
             Some(&nix::pty::Winsize {
@@ -147,7 +147,7 @@ impl Attachment {
             saved,
         }
     }
-    fn output_until(&mut self, predicate: impl Fn(&[u8]) -> bool) -> Vec<u8> {
+    pub(super) fn output_until(&mut self, predicate: impl Fn(&[u8]) -> bool) -> Vec<u8> {
         use std::os::fd::AsFd;
         let mut output = Vec::new();
         wait(|| {

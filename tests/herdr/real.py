@@ -70,6 +70,9 @@ class Jail:
         self.root.mkdir(mode=0o700)
         self.herdr, self.shield = herdr, shield
         self.processes, self.units, self.clients, self.logs = ProcessRecords(self.root), set(), [], []
+        # Every record ever read, by holder ID: a holder that ended deliberately drops its own
+        # record, so the survivor census never relies on the records still on disk.
+        self.seen = {}
         self.client_output = []
         self.handoff_pending = False
         self.env = {'HOME': str(self.root), 'PATH': '/usr/bin:/bin', 'TERM': 'xterm-256color',
@@ -191,6 +194,7 @@ class Jail:
                 if value.get('unit'):
                     assert value['unit'].startswith('herdr-shield-test-')
                     self.units.add(value['unit'])
+                self.seen[value['id']] = value
                 results.append(value)
         return results
 
@@ -262,10 +266,14 @@ class Jail:
         for log in self.logs:
             log.close()
         survivors = [process.pid for process, _, _ in self.processes if live(process.pid)]
-        for meta in self.metadata():
+        self.metadata()
+        for meta in self.seen.values():
             for key in ('holder', 'child'):
-                if meta.get(key) and live(meta[key]['pid']):
-                    survivors.append(meta[key]['pid'])
+                # A record read long ago names a PID another process may reuse: match its start.
+                recorded = meta.get(key)
+                observed = recorded and identity(recorded['pid'])
+                if observed and observed[1] == str(recorded['start']) and observed[2] not in ('Z', 'X'):
+                    survivors.append(recorded['pid'])
         print('CLEANUP survivors', survivors, flush=True)
         assert not survivors, f'ERROR: owned survivors {survivors}'
         for path in self.root.rglob('*.sock'):

@@ -113,7 +113,7 @@ fn bootstrap(paths: &Paths) -> Result<(Metadata, registry::Binding)> {
         .filter(|meta| {
             meta.binding.socket == binding.socket
                 && meta.binding.pane == binding.pane
-                && meta.state != "terminated"
+                && !meta.ended_deliberately()
         })
         .collect();
     if candidates.len() > 1 {
@@ -323,7 +323,17 @@ fn run(
                     previous_revision = revision;
                 }
                 if final_frame.payload["state"] == "exited" {
-                    println!("\r\nherdr-shield: owned shell exited; use list for status\r");
+                    // This client has now shown the exit, so the holder ends on its detach.
+                    let status = protocol::exchange(
+                        &mut stream,
+                        &Frame::new(&meta.id, "status", json!({})),
+                    )?;
+                    println!(
+                        "\r\nherdr-shield: {}; its holder ends on detach\r",
+                        status.payload["reason"]
+                            .as_str()
+                            .unwrap_or("owned shell exited")
+                    );
                     break;
                 }
                 next_render = Instant::now() + Duration::from_millis(40);
@@ -383,6 +393,16 @@ fn run(
     let _ = protocol::exchange(&mut stream, &Frame::new(&meta.id, "detach", json!({})));
     if let Err(error) = result {
         if holder::client(paths, meta).is_err() {
+            // A deliberately ended holder removes its own record as its last step.
+            if matches!(Metadata::record(paths, &meta.id).try_exists(), Ok(false)) {
+                return recovery::plain(
+                    &paths.config()?,
+                    &format!(
+                        "holder {} ended and removed its record; connection failure: {error}",
+                        meta.id
+                    ),
+                );
+            }
             let latest = Metadata::load(paths, &meta.id)?;
             return recovery::missing(&latest, &paths.config()?, &error.to_string());
         }

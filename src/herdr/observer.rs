@@ -160,7 +160,10 @@ fn follow(reader: &mut impl BufRead, shared: &Shared, mut meta: Metadata) -> Res
                 }
             }
             if let super::schema::EventData::PaneClosed { pane_id, .. } = event.data {
-                if pane_id == state.meta.binding.pane && state.meta.state == "running" {
+                // An exited shell's holder ends on the close too, never waiting out its grace.
+                if pane_id == state.meta.binding.pane
+                    && matches!(state.meta.state.as_str(), "running" | "exited")
+                {
                     if let Some(child) = state.child.as_mut() {
                         if child.try_wait()?.is_none() {
                             child.kill()?;
@@ -202,64 +205,69 @@ mod tests {
             workspace: "w1".into(),
             server: Identity::read(std::process::id()).unwrap(),
         };
-        let mut meta = Metadata::new(binding, "/".into()).unwrap();
-        meta.state = "running".into();
-        let shared = Arc::new(Mutex::new(State {
-            paths: Paths {
-                home: root.clone(),
-                config: root.clone(),
-                state: root.clone(),
-                runtime: root.clone(),
-            },
-            meta: meta.clone(),
-            terminal: Arc::new(Mutex::new(Terminal::new(Size::new(24, 80).unwrap()))),
-            writer: None,
-            master: None,
-            child: None,
-            lease: None,
-            stopping: false,
-        }));
-        // Two moves back to back: the second lands before any re-subscribe could.
-        let events = concat!(
-            r#"{"event":"pane_moved","data":{"type":"pane_moved","previous_pane_id":"w1:p1","previous_tab_id":"w1:t1","previous_workspace_id":"w1","pane":{"pane_id":"w2:p1","terminal_id":"t1","workspace_id":"w2","tab_id":"w2:t1","focused":true,"agent_status":"unknown","revision":1}}}"#,
-            "\n",
-            r#"{"event":"pane_future","data":{"type":"pane_future","pane_id":"w2:p1"}}"#,
-            "\n",
-            r#"{"event":"pane_moved","data":{"type":"pane_moved","previous_pane_id":"w2:p1","previous_tab_id":"w2:t1","previous_workspace_id":"w2","pane":{"pane_id":"w3:p1","terminal_id":"t1","workspace_id":"w3","tab_id":"w3:t1","focused":true,"agent_status":"unknown","revision":1}}}"#,
-            "\n",
-            r#"{"event":"pane_closed","data":{"type":"pane_closed","pane_id":"w3:p1","workspace_id":"w3"}}"#,
-            "\n"
-        );
-        assert_eq!(
-            skipped(
-                &json!({"event":"pane_future","data":{"type":"pane_future","pane_id":"w1:p1"}})
-            ),
-            "herdr-shield: observer skipped event \"pane_future\", which the pinned v22 schema lacks"
-        );
-        follow(&mut std::io::Cursor::new(events), &shared, meta.clone()).unwrap();
-        let state = shared.lock().unwrap();
-        assert_eq!(
-            (
-                state.meta.binding.pane.as_str(),
-                state
-                    .meta
-                    .history
-                    .iter()
-                    .map(|entry| entry.pane.as_str())
-                    .collect::<Vec<_>>(),
-                state.meta.generation,
-                state.meta.state.as_str(),
-                state.stopping
-            ),
-            (
-                "w3:p1",
-                vec!["w1:p1", "w2:p1"],
-                meta.generation + 2,
-                "terminated",
-                true
-            )
-        );
-        drop(state);
+        // A live shell's holder and one whose shell already exited both end on the close.
+        for lifecycle in ["running", "exited"] {
+            let mut meta = Metadata::new(binding.clone(), "/".into()).unwrap();
+            meta.state = lifecycle.into();
+            let shared = Arc::new(Mutex::new(State {
+                paths: Paths {
+                    home: root.clone(),
+                    config: root.clone(),
+                    state: root.clone(),
+                    runtime: root.clone(),
+                },
+                meta: meta.clone(),
+                terminal: Arc::new(Mutex::new(Terminal::new(Size::new(24, 80).unwrap()))),
+                writer: None,
+                master: None,
+                child: None,
+                lease: None,
+                exit: None,
+                stopping: false,
+            }));
+            // Two moves back to back: the second lands before any re-subscribe could.
+            let events = concat!(
+                r#"{"event":"pane_moved","data":{"type":"pane_moved","previous_pane_id":"w1:p1","previous_tab_id":"w1:t1","previous_workspace_id":"w1","pane":{"pane_id":"w2:p1","terminal_id":"t1","workspace_id":"w2","tab_id":"w2:t1","focused":true,"agent_status":"unknown","revision":1}}}"#,
+                "\n",
+                r#"{"event":"pane_future","data":{"type":"pane_future","pane_id":"w2:p1"}}"#,
+                "\n",
+                r#"{"event":"pane_moved","data":{"type":"pane_moved","previous_pane_id":"w2:p1","previous_tab_id":"w2:t1","previous_workspace_id":"w2","pane":{"pane_id":"w3:p1","terminal_id":"t1","workspace_id":"w3","tab_id":"w3:t1","focused":true,"agent_status":"unknown","revision":1}}}"#,
+                "\n",
+                r#"{"event":"pane_closed","data":{"type":"pane_closed","pane_id":"w3:p1","workspace_id":"w3"}}"#,
+                "\n"
+            );
+            assert_eq!(
+                skipped(
+                    &json!({"event":"pane_future","data":{"type":"pane_future","pane_id":"w1:p1"}})
+                ),
+                "herdr-shield: observer skipped event \"pane_future\", which the pinned v22 schema lacks"
+            );
+            follow(&mut std::io::Cursor::new(events), &shared, meta.clone()).unwrap();
+            let state = shared.lock().unwrap();
+            assert_eq!(
+                (
+                    state.meta.binding.pane.as_str(),
+                    state
+                        .meta
+                        .history
+                        .iter()
+                        .map(|entry| entry.pane.as_str())
+                        .collect::<Vec<_>>(),
+                    state.meta.generation,
+                    state.meta.state.as_str(),
+                    state.stopping
+                ),
+                (
+                    "w3:p1",
+                    vec!["w1:p1", "w2:p1"],
+                    meta.generation + 2,
+                    "terminated",
+                    true
+                ),
+                "holder {lifecycle} at the close"
+            );
+            drop(state);
+        }
         std::fs::remove_dir_all(root).unwrap();
     }
 

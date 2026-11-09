@@ -6,7 +6,7 @@ use nix::fcntl::{Flock, FlockArg};
 use serde::{Deserialize, Serialize};
 
 use crate::config::{Paths, atomic_json, random_id, read_json, valid_id};
-use crate::lifetime::identity::Identity;
+use crate::lifetime::identity::{Identity, Life};
 use crate::{Result, fail};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -130,14 +130,66 @@ impl Metadata {
         Ok(())
     }
 
+    /// The holder ended deliberately: an explicit confirmed kill, an authenticated intentional
+    /// pane close, or the end after its owned child's exit was shown or its detached grace
+    /// passed. Each writes `terminated`, its reason naming which.
+    pub fn ended_deliberately(&self) -> bool {
+        self.state == "terminated"
+    }
+
+    /// Removes this holder's runtime sockets and directory, then its record: the one door for
+    /// dropping a record. A failure keeps the record, so the next pass retries.
+    pub fn drop_record(&self, paths: &Paths) -> Result<()> {
+        let dir = paths.holder_path(&self.id)?;
+        for name in ["holder.sock", "herdr-api.sock"] {
+            absent_ok(fs::remove_file(dir.join(name)))?;
+        }
+        absent_ok(fs::remove_dir(&dir))?;
+        fs::remove_file(Self::record(paths, &self.id))?;
+        Ok(())
+    }
+
+    /// Drops each record whose holder ended deliberately and whose recorded PID/boot/start
+    /// identity is proven gone; returns the records kept and the IDs dropped. A holder lost
+    /// for an unknown or ambiguous cause keeps its record, and so does a failed drop.
+    pub fn prune(paths: &Paths, metas: Vec<Self>) -> (Vec<Self>, Vec<String>) {
+        let mut kept = Vec::new();
+        let mut dropped = Vec::new();
+        for meta in metas {
+            let gone = meta
+                .holder
+                .as_ref()
+                .is_some_and(|identity| identity.life() == Life::Gone);
+            if meta.ended_deliberately() && gone {
+                match meta.drop_record(paths) {
+                    Ok(()) => {
+                        dropped.push(meta.id);
+                        continue;
+                    }
+                    Err(error) => eprintln!(
+                        "herdr-shield: dropping the record of ended holder {} failed: {error}; record retained",
+                        meta.id
+                    ),
+                }
+            }
+            kept.push(meta);
+        }
+        (kept, dropped)
+    }
+
+    /// Where holder `id`'s record lives: the one door for its path.
+    pub fn record(paths: &Paths, id: &str) -> PathBuf {
+        paths.state.join(format!("{id}.json"))
+    }
+
     pub fn save(&self, paths: &Paths) -> Result<()> {
         self.validate()?;
-        atomic_json(&paths.state.join(format!("{}.json", self.id)), self)
+        atomic_json(&Self::record(paths, &self.id), self)
     }
 
     pub fn load(paths: &Paths, id: &str) -> Result<Self> {
         valid_id(id)?;
-        let value: Self = read_json(&paths.state.join(format!("{id}.json")))?;
+        let value: Self = read_json(&Self::record(paths, id))?;
         value.validate()?;
         if value.id != id {
             return fail("registry holder ID mismatch; retained");
@@ -181,6 +233,14 @@ impl Metadata {
         result.sort_by(|a, b| a.id.cmp(&b.id));
         unreadable.sort_by(|a, b| a.id.cmp(&b.id));
         Ok((result, unreadable))
+    }
+}
+
+/// A removal whose target is already absent succeeded.
+fn absent_ok(result: std::io::Result<()>) -> Result<()> {
+    match result {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error.into()),
+        _ => Ok(()),
     }
 }
 

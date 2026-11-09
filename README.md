@@ -38,7 +38,7 @@ Same PID, same shell variable, same screen: the shell never noticed the crash.
 ## Why herdr-shield
 
 - **Your process survives, not a copy of it.** Snapshot plugins such as [herdr-resurrect](https://github.com/ntindle/herdr-resurrect) record a layout and start programs again after a crash; herdr-shield keeps the original process running, so nothing is relaunched and nothing in memory is lost.
-- **It never kills on a guess.** A holder ends only when Herdr closes that exact pane and herdr-shield authenticates the close. A crash, a missing socket, an EOF or an empty pane list keeps the holder.
+- **It never kills on a guess.** A holder ends only when Herdr closes that exact pane and herdr-shield authenticates the close, when you `kill` it, or after its own shell exited and the exit was shown to an attached client (or an hour passed with none attached). A crash, a missing socket, an EOF or an empty pane list keeps the holder, and its record.
 - **It tells you what is not protected.** Every pane is reported PROTECTED or UNPROTECTED with the reason, and every orphaned holder comes with its exact cleanup command.
 - **It never reruns a command for you.** If a holder is lost, a recovery screen shows the captured command; Enter reruns it only after the original process is proven gone.
 - **It fails safe.** Where a holder cannot be verified, herdr-shield prints UNPROTECTED with the reason and opens your configured plain shell.

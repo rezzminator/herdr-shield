@@ -173,15 +173,20 @@ impl Jail {
     }
 }
 
-pub fn wait(mut predicate: impl FnMut() -> bool) {
+/// Whether `predicate` comes to hold within the bound, polled.
+pub fn poll(mut predicate: impl FnMut() -> bool) -> bool {
     let until = Instant::now() + Duration::from_secs(15);
     while Instant::now() < until {
         if predicate() {
-            return;
+            return true;
         }
         std::thread::sleep(Duration::from_millis(20));
     }
-    panic!("ERROR: predicate timeout");
+    false
+}
+
+pub fn wait(predicate: impl FnMut() -> bool) {
+    assert!(poll(predicate), "ERROR: predicate timeout");
 }
 
 /// The one door for a test unit's `systemctl` action: the user manager's own bus, never the

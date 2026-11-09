@@ -44,14 +44,20 @@ impl Paths {
         Ok(config)
     }
 
+    /// A holder's private runtime directory, created and checked on the way.
     pub fn holder_dir(&self, id: &str) -> Result<PathBuf> {
-        valid_id(id)?;
-        let path = self.runtime.join(id);
+        let path = self.holder_path(id)?;
         secure_dir(&path)?;
         if path.join("holder.sock").as_os_str().len() >= 104 {
             return fail("runtime socket path too long; choose a shorter XDG_RUNTIME_DIR");
         }
         Ok(path)
+    }
+
+    /// A holder's private runtime directory, neither created nor checked.
+    pub fn holder_path(&self, id: &str) -> Result<PathBuf> {
+        valid_id(id)?;
+        Ok(self.runtime.join(id))
     }
 }
 

@@ -94,6 +94,26 @@ pub fn report(paths: &Paths) -> Result<Value> {
         Ok(socket) => super::rpc(socket, "pane.list", json!({})).and_then(enumerate),
         Err(error) => fail(&error.to_string()),
     };
+    let process_census = endpoint
+        .as_ref()
+        .map_err(ToString::to_string)
+        .and_then(|socket| {
+            super::connect(socket)
+                .and_then(|stream| {
+                    let server =
+                        crate::lifetime::identity::Identity::read(protocol::peer(&stream)?)?;
+                    super::census::pty_children(&server)
+                })
+                .map_err(|error| error.to_string())
+        });
+    // Only a report whose every enumeration succeeded drops records; an ERROR drops nothing,
+    // and an unreadable record is one.
+    let (metas, pruned) = if enumeration.is_ok() && process_census.is_ok() && unreadable.is_empty()
+    {
+        Metadata::prune(paths, metas)
+    } else {
+        (metas, Vec::new())
+    };
     let mut panes = Vec::new();
     let mut holders = Vec::new();
     let mut known_processes = Vec::new();
@@ -191,18 +211,6 @@ pub fn report(paths: &Paths) -> Result<Value> {
             panes.push(json!({"pane_id":pane.pane_id,"terminal_id":pane.terminal_id,"status":if protected {"PROTECTED"}else{"UNPROTECTED"},"reason":reason}));
         }
     }
-    let process_census = endpoint
-        .as_ref()
-        .map_err(ToString::to_string)
-        .and_then(|socket| {
-            super::connect(socket)
-                .and_then(|stream| {
-                    let server =
-                        crate::lifetime::identity::Identity::read(protocol::peer(&stream)?)?;
-                    super::census::pty_children(&server)
-                })
-                .map_err(|error| error.to_string())
-        });
     if let Ok(processes) = &process_census {
         for process in processes {
             if !known_processes.contains(process) {
@@ -227,7 +235,7 @@ pub fn report(paths: &Paths) -> Result<Value> {
             .unwrap_or_else(|error| json!({"unreadable":error.to_string()}))
     });
     Ok(
-        json!({"enumeration":if error.is_some(){"ERROR"}else if panes.is_empty(){"EMPTY"}else{"OK"},"error":error,"pty_enumeration":{"status":if process_census.is_ok(){"OK"}else{"ERROR"},"observed":process_census.as_ref().ok().map(Vec::len)},"previous_reconciliation_error":previous,"panes":panes,"holders":holders,"unreadable_holders":unreadable,"coverage":DOORS.iter().map(|(door,status)|json!({"door":door,"status":status})).collect::<Vec<_>>()}),
+        json!({"enumeration":if error.is_some(){"ERROR"}else if panes.is_empty(){"EMPTY"}else{"OK"},"error":error,"pty_enumeration":{"status":if process_census.is_ok(){"OK"}else{"ERROR"},"observed":process_census.as_ref().ok().map(Vec::len)},"previous_reconciliation_error":previous,"panes":panes,"holders":holders,"pruned_holders":pruned,"unreadable_holders":unreadable,"coverage":DOORS.iter().map(|(door,status)|json!({"door":door,"status":status})).collect::<Vec<_>>()}),
     )
 }
 

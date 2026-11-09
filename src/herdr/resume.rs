@@ -467,6 +467,7 @@ mod tests {
             master: None,
             child: None,
             lease: None,
+            exit: None,
             stopping: false,
         }));
         let save = |slot: Value, extra: &str| {
