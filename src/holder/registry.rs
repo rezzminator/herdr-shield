@@ -322,4 +322,42 @@ mod tests {
         meta.schema = 99;
         assert!(meta.validate().is_err());
     }
+
+    #[test]
+    fn a_status_probe_racing_a_dropped_record_leaves_no_runtime_directory() {
+        let binding = Binding {
+            socket: "/socket".into(),
+            pane: "w1:p1".into(),
+            tab: "w1:t1".into(),
+            workspace: "w1".into(),
+            server: Identity::read(std::process::id()).unwrap(),
+        };
+        let meta = Metadata::new(binding, "/".into()).unwrap();
+        let root = std::env::temp_dir().join(format!("registry-{}", random_id().unwrap()));
+        crate::config::secure_dir(&root).unwrap();
+        let paths = Paths {
+            home: root.clone(),
+            config: root.clone(),
+            state: root.clone(),
+            runtime: root.clone(),
+        };
+        meta.save(&paths).unwrap();
+        let dir = paths.holder_dir(&meta.id).unwrap();
+        assert!(
+            dir.is_dir(),
+            "the holder's runtime directory exists while it runs"
+        );
+        meta.drop_record(&paths).unwrap();
+        assert!(crate::holder::client(&paths, &meta).is_err());
+        assert_eq!(
+            (
+                dir.exists(),
+                root.join(format!("{}.json", meta.id)).exists()
+            ),
+            (false, false),
+            "a probe after the drop must not recreate {}",
+            dir.display()
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
 }

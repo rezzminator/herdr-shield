@@ -344,7 +344,7 @@ fn dispatch(state: &mut State, owner: &str, frame: &Frame) -> Result<(&'static s
 }
 
 pub fn client(paths: &Paths, meta: &Metadata) -> Result<UnixStream> {
-    let mut stream = UnixStream::connect(paths.holder_dir(&meta.id)?.join("holder.sock"))?;
+    let mut stream = UnixStream::connect(paths.existing_holder_dir(&meta.id)?.join("holder.sock"))?;
     let pid = protocol::peer(&stream)?;
     if meta
         .holder

@@ -54,6 +54,15 @@ impl Paths {
         Ok(path)
     }
 
+    /// A holder's existing private runtime directory, checked but never created: a client
+    /// probing a holder that just dropped its record must not leave an empty directory.
+    pub fn existing_holder_dir(&self, id: &str) -> Result<PathBuf> {
+        let path = self.holder_path(id)?;
+        check_ancestors(&path)?;
+        check_private(&path)?;
+        Ok(path)
+    }
+
     /// A holder's private runtime directory, neither created nor checked.
     pub fn holder_path(&self, id: &str) -> Result<PathBuf> {
         valid_id(id)?;
@@ -77,10 +86,19 @@ fn root(key: &str, fallback: PathBuf) -> Result<PathBuf> {
 }
 
 pub fn secure_dir(path: &Path) -> Result<()> {
+    // Check every existing ancestor before creating anything through it.
+    check_ancestors(path)?;
+    if !path.exists() {
+        fs::create_dir_all(path)?;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+    }
+    check_private(path)
+}
+
+fn check_ancestors(path: &Path) -> Result<()> {
     if !path.is_absolute() {
         return fail("private directory must be absolute");
     }
-    // Check every existing ancestor before creating anything through it.
     for ancestor in path.ancestors() {
         match fs::symlink_metadata(ancestor) {
             Ok(meta) if meta.file_type().is_symlink() => return fail("symlinked private path"),
@@ -89,10 +107,10 @@ pub fn secure_dir(path: &Path) -> Result<()> {
             Err(e) => return Err(e.into()),
         }
     }
-    if !path.exists() {
-        fs::create_dir_all(path)?;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
-    }
+    Ok(())
+}
+
+fn check_private(path: &Path) -> Result<()> {
     let meta = fs::symlink_metadata(path)?;
     if !meta.is_dir() || meta.uid() != Uid::current().as_raw() || meta.mode() & 0o077 != 0 {
         return fail("private root must be owned by this user and mode 0700");
